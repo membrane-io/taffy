@@ -208,6 +208,9 @@ use inner::CompactLengthInner;
 #[repr(transparent)]
 pub struct CompactLength(CompactLengthInner);
 
+#[allow(unsafe_code)]
+unsafe impl Send for CompactLength {}
+
 impl CompactLength {
     /// The tag indicating a calc() value
     #[cfg(feature = "calc")]
