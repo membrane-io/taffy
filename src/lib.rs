@@ -65,6 +65,9 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
+// Without the `calc` feature, the `calc`/`calc_resolver` params of the resolver
+// functions are only referenced inside `#[cfg(feature = "calc")]` match arms.
+#![cfg_attr(not(feature = "calc"), allow(unused_variables))]
 
 // We always need std for the tests
 // See <https://github.com/la10736/rstest/issues/149#issuecomment-1156402989>

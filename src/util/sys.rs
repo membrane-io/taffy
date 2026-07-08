@@ -39,6 +39,7 @@ mod std {
     /// Rounds up to the nearest whole number
     #[must_use]
     #[inline(always)]
+    #[allow(dead_code)]
     pub(crate) fn ceil(value: f32) -> f32 {
         value.ceil()
     }
@@ -46,6 +47,7 @@ mod std {
     /// Rounds down to the nearest whole number
     #[must_use]
     #[inline(always)]
+    #[allow(dead_code)]
     pub(crate) fn floor(value: f32) -> f32 {
         value.floor()
     }

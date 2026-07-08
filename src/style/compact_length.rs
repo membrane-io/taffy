@@ -14,13 +14,11 @@ mod compat {
 
     /// Raw transmutation from `f32` to `u32`.
     pub const fn f32_to_bits(val: f32) -> u32 {
-        // SAFETY: `u32` is a plain old datatype so we can always transmute to it.
-        unsafe { core::mem::transmute(val) }
+        val.to_bits()
     }
     /// Raw transmutation from `u32` to `f32`.
     pub const fn f32_from_bits(v: u32) -> f32 {
-        // SAFETY: `u32` is a plain old datatype so we can always transmute from it.
-        unsafe { core::mem::transmute(v) }
+        f32::from_bits(v)
     }
 
     /// Tag a pointer preserving provenance (requires Rust 1.84)
@@ -144,6 +142,7 @@ mod inner {
     impl CompactLengthInner {
         /// Construct a `CompactLengthInner` from a tag and pointer
         #[inline(always)]
+        #[allow(dead_code)] // only constructed via the `calc` feature
         pub(super) fn from_ptr(ptr: *const (), tag: usize) -> Self {
             Self { ptr, tag }
         }
@@ -175,6 +174,7 @@ mod inner {
 
         /// Get the pointer value
         #[inline(always)]
+        #[allow(dead_code)] // only read via the `calc` feature
         pub(super) fn ptr(self) -> *const () {
             self.ptr
         }
