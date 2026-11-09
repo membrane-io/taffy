@@ -18,6 +18,48 @@ pub(crate) struct CacheEntry<T> {
     content: T,
 }
 
+impl<T> CacheEntry<T> {
+    /// Whether this entry, with the size `cached_size`, is the result of a request with
+    /// `known_dimensions` and `available_space`.
+    fn answers(
+        &self,
+        cached_size: Size<f32>,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+    ) -> bool {
+        axis_answers(
+            known_dimensions.width,
+            self.known_dimensions.width,
+            cached_size.width,
+            self.available_space.width,
+            available_space.width,
+        ) && axis_answers(
+            known_dimensions.height,
+            self.known_dimensions.height,
+            cached_size.height,
+            self.available_space.height,
+            available_space.height,
+        )
+    }
+}
+
+/// Whether a cache entry answers a request on one axis.
+///
+/// A request with a known size can use an entry whose size on the axis is equal. An entry that was
+/// computed in a min-content space is the exception: its descendants were laid out in the
+/// min-content space too. A child that is narrower than the node then wraps its text at the
+/// min-content width, so its height differs from the height for the known size.
+fn axis_answers(
+    known: Option<f32>,
+    entry_known: Option<f32>,
+    cached_size: f32,
+    entry_space: AvailableSpace,
+    space: AvailableSpace,
+) -> bool {
+    let size_matches = known == Some(cached_size) && entry_space != AvailableSpace::MinContent;
+    (known == entry_known || size_matches) && (known.is_some() || entry_space.is_roughly_equal(space))
+}
+
 /// A cache for caching the results of a sizing a Grid Item or Flexbox Item
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
@@ -117,32 +159,12 @@ impl Cache {
         match run_mode {
             RunMode::PerformLayout => self
                 .final_layout_entry
-                .filter(|entry| {
-                    let cached_size = entry.content.size;
-                    (known_dimensions.width == entry.known_dimensions.width
-                        || known_dimensions.width == Some(cached_size.width))
-                        && (known_dimensions.height == entry.known_dimensions.height
-                            || known_dimensions.height == Some(cached_size.height))
-                        && (known_dimensions.width.is_some()
-                            || entry.available_space.width.is_roughly_equal(available_space.width))
-                        && (known_dimensions.height.is_some()
-                            || entry.available_space.height.is_roughly_equal(available_space.height))
-                })
+                .filter(|entry| entry.answers(entry.content.size, known_dimensions, available_space))
                 .map(|e| e.content),
             RunMode::ComputeSize => {
                 for entry in self.measure_entries.iter().flatten() {
-                    let cached_size = entry.content;
-
-                    if (known_dimensions.width == entry.known_dimensions.width
-                        || known_dimensions.width == Some(cached_size.width))
-                        && (known_dimensions.height == entry.known_dimensions.height
-                            || known_dimensions.height == Some(cached_size.height))
-                        && (known_dimensions.width.is_some()
-                            || entry.available_space.width.is_roughly_equal(available_space.width))
-                        && (known_dimensions.height.is_some()
-                            || entry.available_space.height.is_roughly_equal(available_space.height))
-                    {
-                        return Some(LayoutOutput::from_outer_size(cached_size));
+                    if entry.answers(entry.content, known_dimensions, available_space) {
+                        return Some(LayoutOutput::from_outer_size(entry.content));
                     }
                 }
 
