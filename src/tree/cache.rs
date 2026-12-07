@@ -3,19 +3,103 @@ use crate::geometry::Size;
 use crate::style::AvailableSpace;
 use crate::tree::{LayoutOutput, RunMode};
 
-/// The number of cache entries for each node in the tree
-const CACHE_SIZE: usize = 9;
+/// The number of size results that the cache of one node keeps.
+///
+/// In one layout, a flexbox parent can ask a node for its size with more than 9 different inputs.
+/// For example, it asks with a known width and a definite available height, and then with the same
+/// known width and a max-content available height. When the cache keeps fewer results than that,
+/// each new result removes a result that the next query needs, and taffy measures the subtree
+/// again. In the gaze JSX tests, 90% of the nodes read 12 or fewer of their results before the next
+/// clear of the cache.
+const CACHE_SIZE: usize = 12;
+
+// `Cache::measure_count` is a `u8`.
+const _: () = assert!(CACHE_SIZE <= u8::MAX as usize);
+
+/// The bit pattern that holds `None` in a known dimension of [`CacheInputs`].
+///
+/// This pattern and the two patterns below are NaN values. `encode_number` replaces each NaN input
+/// with `f32::NAN`, so a number never has one of these patterns.
+const NONE_BITS: u32 = 0x7fc0_0001;
+/// The bit pattern that holds `AvailableSpace::MinContent` in [`CacheInputs`].
+const MIN_CONTENT_BITS: u32 = 0x7fc0_0002;
+/// The bit pattern that holds `AvailableSpace::MaxContent` in [`CacheInputs`].
+const MAX_CONTENT_BITS: u32 = 0x7fc0_0003;
+
+/// The bit pattern of `value`. Each NaN gets the pattern of `f32::NAN`.
+fn encode_number(value: f32) -> u32 {
+    if value.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// The inputs of one layout request: the known dimensions and the available space.
+///
+/// Each value is one `f32` bit pattern. An `Option<f32>` and an `AvailableSpace` each use 8 bytes,
+/// so this type uses 16 bytes in place of 32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+struct CacheInputs {
+    /// The known dimensions. `NONE_BITS` holds `None`.
+    known_dimensions: Size<u32>,
+    /// The available space. `MIN_CONTENT_BITS` and `MAX_CONTENT_BITS` hold the two variants that
+    /// are not a number.
+    available_space: Size<u32>,
+}
+
+impl CacheInputs {
+    /// The inputs with all values zero, for a slot that holds no entry.
+    const ZERO: Self =
+        Self { known_dimensions: Size { width: 0, height: 0 }, available_space: Size { width: 0, height: 0 } };
+
+    /// Encode the inputs of one request.
+    fn new(known_dimensions: Size<Option<f32>>, available_space: Size<AvailableSpace>) -> Self {
+        Self {
+            known_dimensions: known_dimensions.map(|known| known.map_or(NONE_BITS, encode_number)),
+            available_space: available_space.map(|space| match space {
+                AvailableSpace::Definite(value) => encode_number(value),
+                AvailableSpace::MinContent => MIN_CONTENT_BITS,
+                AvailableSpace::MaxContent => MAX_CONTENT_BITS,
+            }),
+        }
+    }
+
+    /// Decode the known dimensions.
+    fn known_dimensions(self) -> Size<Option<f32>> {
+        self.known_dimensions.map(|bits| if bits == NONE_BITS { None } else { Some(f32::from_bits(bits)) })
+    }
+
+    /// Decode the available space.
+    fn available_space(self) -> Size<AvailableSpace> {
+        self.available_space.map(|bits| match bits {
+            MIN_CONTENT_BITS => AvailableSpace::MinContent,
+            MAX_CONTENT_BITS => AvailableSpace::MaxContent,
+            _ => AvailableSpace::Definite(f32::from_bits(bits)),
+        })
+    }
+
+    /// Whether the decoded values are equal to `known_dimensions` and `available_space`, with the
+    /// `f32` equality.
+    fn equals(self, known_dimensions: Size<Option<f32>>, available_space: Size<AvailableSpace>) -> bool {
+        self.known_dimensions() == known_dimensions && self.available_space() == available_space
+    }
+}
 
 /// Cached intermediate layout results
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 pub(crate) struct CacheEntry<T> {
-    /// The initial cached size of the node itself
-    known_dimensions: Size<Option<f32>>,
-    /// The initial cached size of the parent's node
-    available_space: Size<AvailableSpace>,
+    /// The known dimensions of the node and the available space of the request
+    inputs: CacheInputs,
     /// The cached size and baselines of the item
     content: T,
+}
+
+impl CacheEntry<Size<f32>> {
+    /// A slot that holds no entry.
+    const EMPTY: Self = Self { inputs: CacheInputs::ZERO, content: Size { width: 0.0, height: 0.0 } };
 }
 
 impl<T> CacheEntry<T> {
@@ -27,17 +111,19 @@ impl<T> CacheEntry<T> {
         known_dimensions: Size<Option<f32>>,
         available_space: Size<AvailableSpace>,
     ) -> bool {
+        let entry_known = self.inputs.known_dimensions();
+        let entry_space = self.inputs.available_space();
         axis_answers(
             known_dimensions.width,
-            self.known_dimensions.width,
+            entry_known.width,
             cached_size.width,
-            self.available_space.width,
+            entry_space.width,
             available_space.width,
         ) && axis_answers(
             known_dimensions.height,
-            self.known_dimensions.height,
+            entry_known.height,
             cached_size.height,
-            self.available_space.height,
+            entry_space.height,
             available_space.height,
         )
     }
@@ -66,8 +152,11 @@ fn axis_answers(
 pub struct Cache {
     /// The cache entry for the node's final layout
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
-    /// The cache entries for the node's preliminary size measurements
-    measure_entries: [Option<CacheEntry<Size<f32>>>; CACHE_SIZE],
+    /// The cache entries for the node's preliminary size measurements, newest first. Only the
+    /// first `measure_count` entries hold a result.
+    measure_entries: [CacheEntry<Size<f32>>; CACHE_SIZE],
+    /// The number of entries in `measure_entries` that hold a result
+    measure_count: u8,
     /// Tracks if all cache entries are empty
     is_empty: bool,
 }
@@ -81,71 +170,17 @@ impl Default for Cache {
 impl Cache {
     /// Create a new empty cache
     pub const fn new() -> Self {
-        Self { final_layout_entry: None, measure_entries: [None; CACHE_SIZE], is_empty: true }
+        Self {
+            final_layout_entry: None,
+            measure_entries: [CacheEntry::EMPTY; CACHE_SIZE],
+            measure_count: 0,
+            is_empty: true,
+        }
     }
 
-    /// Return the cache slot to cache the current computed result in
-    ///
-    /// ## Caching Strategy
-    ///
-    /// We need multiple cache slots, because a node's size is often queried by it's parent multiple times in the course of the layout
-    /// process, and we don't want later results to clobber earlier ones.
-    ///
-    /// The two variables that we care about when determining cache slot are:
-    ///
-    ///   - How many "known_dimensions" are set. In the worst case, a node may be called first with neither dimension known, then with one
-    ///     dimension known (either width of height - which doesn't matter for our purposes here), and then with both dimensions known.
-    ///   - Whether unknown dimensions are being sized under a min-content or a max-content available space constraint (definite available space
-    ///     shares a cache slot with max-content because a node will generally be sized under one or the other but not both).
-    ///
-    /// ## Cache slots:
-    ///
-    /// - Slot 0: Both known_dimensions were set
-    /// - Slots 1-4: 1 of 2 known_dimensions were set and:
-    ///   - Slot 1: width but not height known_dimension was set and the other dimension was either a MaxContent or Definite available space constraintraint
-    ///   - Slot 2: width but not height known_dimension was set and the other dimension was a MinContent constraint
-    ///   - Slot 3: height but not width known_dimension was set and the other dimension was either a MaxContent or Definite available space constraintable space constraint
-    ///   - Slot 4: height but not width known_dimension was set and the other dimension was a MinContent constraint
-    /// - Slots 5-8: Neither known_dimensions were set and:
-    ///   - Slot 5: x-axis available space is MaxContent or Definite and y-axis available space is MaxContent or Definite
-    ///   - Slot 6: x-axis available space is MaxContent or Definite and y-axis available space is MinContent
-    ///   - Slot 7: x-axis available space is MinContent and y-axis available space is MaxContent or Definite
-    ///   - Slot 8: x-axis available space is MinContent and y-axis available space is MinContent
-    #[inline]
-    fn compute_cache_slot(known_dimensions: Size<Option<f32>>, available_space: Size<AvailableSpace>) -> usize {
-        use AvailableSpace::{Definite, MaxContent, MinContent};
-
-        let has_known_width = known_dimensions.width.is_some();
-        let has_known_height = known_dimensions.height.is_some();
-
-        // Slot 0: Both known_dimensions were set
-        if has_known_width && has_known_height {
-            return 0;
-        }
-
-        // Slot 1: width but not height known_dimension was set and the other dimension was either a MaxContent or Definite available space constraint
-        // Slot 2: width but not height known_dimension was set and the other dimension was a MinContent constraint
-        if has_known_width && !has_known_height {
-            return 1 + (available_space.height == MinContent) as usize;
-        }
-
-        // Slot 3: height but not width known_dimension was set and the other dimension was either a MaxContent or Definite available space constraint
-        // Slot 4: height but not width known_dimension was set and the other dimension was a MinContent constraint
-        if has_known_height && !has_known_width {
-            return 3 + (available_space.width == MinContent) as usize;
-        }
-
-        // Slots 5-8: Neither known_dimensions were set and:
-        match (available_space.width, available_space.height) {
-            // Slot 5: x-axis available space is MaxContent or Definite and y-axis available space is MaxContent or Definite
-            (MaxContent | Definite(_), MaxContent | Definite(_)) => 5,
-            // Slot 6: x-axis available space is MaxContent or Definite and y-axis available space is MinContent
-            (MaxContent | Definite(_), MinContent) => 6,
-            // Slot 7: x-axis available space is MinContent and y-axis available space is MaxContent or Definite
-            (MinContent, MaxContent | Definite(_)) => 7,
-            // Slot 8: x-axis available space is MinContent and y-axis available space is MinContent
-            (MinContent, MinContent) => 8,
-        }
+    /// The measure entries that hold a result, newest first
+    fn measure_results(&self) -> &[CacheEntry<Size<f32>>] {
+        &self.measure_entries[..usize::from(self.measure_count)]
     }
 
     /// Try to retrieve a cached result from the cache
@@ -161,15 +196,11 @@ impl Cache {
                 .final_layout_entry
                 .filter(|entry| entry.answers(entry.content.size, known_dimensions, available_space))
                 .map(|e| e.content),
-            RunMode::ComputeSize => {
-                for entry in self.measure_entries.iter().flatten() {
-                    if entry.answers(entry.content, known_dimensions, available_space) {
-                        return Some(LayoutOutput::from_outer_size(entry.content));
-                    }
-                }
-
-                None
-            }
+            RunMode::ComputeSize => self
+                .measure_results()
+                .iter()
+                .find(|entry| entry.answers(entry.content, known_dimensions, available_space))
+                .map(|entry| LayoutOutput::from_outer_size(entry.content)),
             RunMode::PerformHiddenLayout => None,
         }
     }
@@ -182,16 +213,28 @@ impl Cache {
         run_mode: RunMode,
         layout_output: LayoutOutput,
     ) {
+        let inputs = CacheInputs::new(known_dimensions, available_space);
         match run_mode {
             RunMode::PerformLayout => {
                 self.is_empty = false;
-                self.final_layout_entry = Some(CacheEntry { known_dimensions, available_space, content: layout_output })
+                self.final_layout_entry = Some(CacheEntry { inputs, content: layout_output })
             }
             RunMode::ComputeSize => {
                 self.is_empty = false;
-                let cache_slot = Self::compute_cache_slot(known_dimensions, available_space);
-                self.measure_entries[cache_slot] =
-                    Some(CacheEntry { known_dimensions, available_space, content: layout_output.size });
+                let entry = CacheEntry { inputs, content: layout_output.size };
+                // A result for the same inputs replaces the old result. Else the new result goes
+                // first, and when the cache is full, the oldest result goes out of the cache.
+                let same_inputs =
+                    self.measure_results().iter().position(|old| old.inputs.equals(known_dimensions, available_space));
+                match same_inputs {
+                    Some(index) => self.measure_entries[index] = entry,
+                    None => {
+                        let count = (usize::from(self.measure_count) + 1).min(CACHE_SIZE);
+                        self.measure_count = count as u8;
+                        self.measure_entries[..count].rotate_right(1);
+                        self.measure_entries[0] = entry;
+                    }
+                }
             }
             RunMode::PerformHiddenLayout => {}
         }
@@ -204,13 +247,14 @@ impl Cache {
         }
         self.is_empty = true;
         self.final_layout_entry = None;
-        self.measure_entries = [None; CACHE_SIZE];
+        self.measure_entries = [CacheEntry::EMPTY; CACHE_SIZE];
+        self.measure_count = 0;
         ClearState::Cleared
     }
 
     /// Returns true if all cache entries are None, else false
     pub fn is_empty(&self) -> bool {
-        self.final_layout_entry.is_none() && !self.measure_entries.iter().any(|entry| entry.is_some())
+        self.final_layout_entry.is_none() && self.measure_count == 0
     }
 }
 
@@ -220,4 +264,85 @@ pub enum ClearState {
     Cleared,
     /// Everything was already cleared
     AlreadyEmpty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size_request(width: f32) -> (Size<Option<f32>>, Size<AvailableSpace>) {
+        (
+            Size { width: Some(width), height: None },
+            Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent },
+        )
+    }
+
+    fn store_size(cache: &mut Cache, width: f32, height: f32) {
+        let (known, space) = size_request(width);
+        cache.store(known, space, RunMode::ComputeSize, LayoutOutput::from_outer_size(Size { width, height }));
+    }
+
+    fn cached_size(cache: &Cache, width: f32) -> Option<Size<f32>> {
+        let (known, space) = size_request(width);
+        cache.get(known, space, RunMode::ComputeSize).map(|output| output.size)
+    }
+
+    // Each value that a request can contain decodes to the same value.
+    #[test]
+    fn inputs_decode_to_the_encoded_values() {
+        let numbers = [0.0, -0.0, 1.5, -7.25, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN_POSITIVE];
+        for number in numbers {
+            let known = Size { width: Some(number), height: None };
+            let space = Size { width: AvailableSpace::Definite(number), height: AvailableSpace::MinContent };
+            let inputs = CacheInputs::new(known, space);
+            assert_eq!(inputs.known_dimensions().width.map(f32::to_bits), Some(number.to_bits()));
+            assert_eq!(inputs.known_dimensions().height, None);
+            assert_eq!(inputs.available_space().width, AvailableSpace::Definite(number));
+            assert_eq!(inputs.available_space().height, AvailableSpace::MinContent);
+        }
+        let max_content = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
+        assert_eq!(CacheInputs::new(Size::NONE, max_content).available_space(), max_content);
+    }
+
+    // A NaN with the payload of a tag stays a number, so it never reads as `None` or as min-content.
+    #[test]
+    fn a_nan_input_stays_a_number() {
+        let nan = f32::from_bits(NONE_BITS);
+        let space = Size {
+            width: AvailableSpace::Definite(f32::from_bits(MIN_CONTENT_BITS)),
+            height: AvailableSpace::MaxContent,
+        };
+        let inputs = CacheInputs::new(Size { width: Some(nan), height: None }, space);
+        assert!(inputs.known_dimensions().width.is_some_and(f32::is_nan));
+        assert!(matches!(inputs.available_space().width, AvailableSpace::Definite(value) if value.is_nan()));
+    }
+
+    // A full cache drops the oldest result and keeps the newest `CACHE_SIZE` results.
+    #[test]
+    fn a_full_cache_drops_the_oldest_result() {
+        let mut cache = Cache::new();
+        for width in 0..=CACHE_SIZE {
+            store_size(&mut cache, width as f32, 1.0);
+        }
+        assert_eq!(cached_size(&cache, 0.0), None, "the oldest result must leave the cache");
+        for width in 1..=CACHE_SIZE {
+            assert!(cached_size(&cache, width as f32).is_some(), "the cache must keep the result for width {width}");
+        }
+    }
+
+    // A result for the same inputs replaces the old result and does not use a second slot.
+    #[test]
+    fn a_result_for_the_same_inputs_replaces_the_old_result() {
+        let mut cache = Cache::new();
+        store_size(&mut cache, 0.0, 1.0);
+        store_size(&mut cache, 1.0, 1.0);
+        store_size(&mut cache, 0.0, 2.0);
+        assert_eq!(cache.measure_results().len(), 2);
+        assert_eq!(cached_size(&cache, 0.0), Some(Size { width: 0.0, height: 2.0 }));
+    }
+
+    #[test]
+    fn a_size_entry_uses_24_bytes() {
+        assert_eq!(core::mem::size_of::<CacheEntry<Size<f32>>>(), 24);
+    }
 }
